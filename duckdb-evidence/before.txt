@@ -1,0 +1,4 @@
+[VARCHAR, VARCHAR, VARCHAR]
+[('2.00', 1)]
+temp tables (1,)
+Binder Error: No function matches the given name and argument types 'sum(VARCHAR)'. You might need to add explicit type casts.

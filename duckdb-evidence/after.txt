@@ -1,0 +1,4 @@
+[DECIMAL(12,2), TIMESTAMP_NS, VARCHAR]
+[(Decimal('10.00'), 2)]
+temp tables (0,)
+sum (Decimal('12.00'),)

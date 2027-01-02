@@ -2682,15 +2682,14 @@ def research_run(
         raise click.UsageError("Provide a QUERY argument or use --input-file.")
 
     if len(query) > 15000:
-        console.print(f"[yellow]Warning: Query truncated from {len(query)} to 15,000 characters[/yellow]")
+        if not output_json:
+            console.print(f"[yellow]Warning: Query truncated from {len(query)} to 15,000 characters[/yellow]")
         query = query[:15000]
 
     if dry_run:
         # Show where files will go using a placeholder run_id so users can see the layout.
         planned_base = _resolve_research_base_path(output_base, "<run_id>")
-        planned_paths = [f"{planned_base}.json"]
-        if use_text:
-            planned_paths.append(f"{planned_base}.md")
+        planned_paths = [str(path) for path in _research_output_paths(planned_base, use_text)]
         dry_run_data = {
             "dry_run": True,
             "query": query[:200] + "..." if len(query) > 200 else query,
@@ -2714,6 +2713,11 @@ def research_run(
             console.print(f"  [bold]Latency:[/bold]   {RESEARCH_PROCESSORS[processor]}")
             console.print(f"  [bold]Output:[/bold]    {', '.join(planned_paths)}")
         return
+
+    # Only an explicit filename is known before starting a billable task.
+    if not no_wait and not force and output_base and not _research_output_is_directory(output_base):
+        base = _resolve_research_base_path(output_base, "")
+        _check_research_outputs(_research_output_paths(base, use_text), output_json)
 
     # Single-element list captures the run_id from the on_status callback so a
     # Ctrl-C during the long poll can suggest `parallel-cli research poll
@@ -3031,6 +3035,33 @@ def _content_to_markdown(content: Any, level: int = 1) -> str:
     return str(content)
 
 
+def _research_output_is_directory(output_base: str) -> bool:
+    return output_base.endswith(("/", os.sep)) or Path(output_base).is_dir()
+
+
+def _research_output_paths(base: Path, include_markdown: bool) -> list[Path]:
+    # Append extensions so a base such as report.v2 keeps its suffix.
+    paths = [Path(f"{base}.json")]
+    if include_markdown:
+        paths.append(Path(f"{base}.md"))
+    return paths
+
+
+def _check_research_outputs(paths: list[Path], output_json: bool, run_id: str | None = None) -> None:
+    """Check known outputs before submission and the actual outputs again before saving."""
+    existing = [path for path in paths if path.exists()]
+    if not existing:
+        return
+
+    message = "Refusing to overwrite existing output:\n" + "\n".join(f"  {path}" for path in existing)
+    message += "\nPass --force to overwrite."
+    if run_id:
+        message += f"\nUse `parallel-cli research poll {run_id}` with a different -o path to retrieve this run."
+    if output_json:
+        _handle_error(FileExistsError(message), output_json=True, exit_code=EXIT_BAD_INPUT)
+    raise click.ClickException(message)
+
+
 def _resolve_research_base_path(output_base: str | None, run_id: str) -> Path:
     """Resolve the base path for research output files.
 
@@ -3047,8 +3078,7 @@ def _resolve_research_base_path(output_base: str | None, run_id: str) -> Path:
     if not output_base:
         return Path(DEFAULT_RESEARCH_OUTPUT_DIR) / run_id
 
-    looks_like_dir = output_base.endswith(("/", os.sep)) or Path(output_base).is_dir()
-    if looks_like_dir:
+    if _research_output_is_directory(output_base):
         return Path(output_base) / run_id
 
     base_path = Path(output_base)
@@ -3076,10 +3106,6 @@ def _save_and_display_research(
     run_id = result.get("run_id", "research")
 
     base_path = _resolve_research_base_path(output_base, run_id)
-    # Append rather than `.with_suffix(".json")` so unconventional bases like
-    # `report.v2` are preserved as `report.v2.json` (with_suffix would replace).
-    json_path = base_path.parent / f"{base_path.name}.json"
-
     # The SDK's response carries a `type` discriminator ("text" or "json").
     # Fall back to the requested `output_schema` we threaded through, then to
     # a content-shape heuristic for older mocks/poll flows.
@@ -3090,7 +3116,11 @@ def _save_and_display_research(
         or result.get("output_schema") == "text"
         or (response_type is None and isinstance(content, str) and content != "")
     )
-    md_path = base_path.parent / f"{base_path.name}.md" if is_text_response else None
+    paths = _research_output_paths(base_path, is_text_response)
+    if not force:
+        _check_research_outputs(paths, output_json, result.get("run_id"))
+    json_path = paths[0]
+    md_path = paths[1] if is_text_response else None
 
     output_payload = output.copy() if isinstance(output, dict) else output
     if md_path is not None and isinstance(content, str):
@@ -3105,17 +3135,6 @@ def _save_and_display_research(
         "status": result.get("status"),
         "output": output_payload,
     }
-
-    targets = [(json_path, "json")] + ([(md_path, "md")] if md_path else [])
-    if not force:
-        existing = [p for p, _ in targets if p.exists()]
-        if existing:
-            lines = []
-            for p, _ in targets:
-                lines.append(f"  {p} {'(exists)' if p.exists() else '(new)'}")
-            raise click.ClickException(
-                "Refusing to overwrite existing output:\n" + "\n".join(lines) + "\nPass --force to overwrite."
-            )
 
     def _write_outputs(json_target: Path, md_target: Path | None) -> None:
         if md_target is not None and isinstance(content, str):

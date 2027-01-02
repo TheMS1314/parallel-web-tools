@@ -850,29 +850,84 @@ class TestResearchOutputFile:
             assert (tmp_path / "parallel-research" / "trun_xyz.json").exists()
             assert (tmp_path / "parallel-research" / "trun_xyz.md").exists()
 
-    def test_refuses_overwrite_without_force(self, runner, tmp_path):
-        """Existing output files should error out unless --force is passed."""
-        target = tmp_path / "report.json"
-        target.write_text('{"existing": true}')
+    @pytest.mark.parametrize(
+        ("base", "flags", "existing"),
+        [
+            ("report", [], "report.json"),
+            ("report.v2.json", ["--json"], "report.v2.json"),
+            ("report.md", ["--text", "--json"], "report.md"),
+            ("report.md", ["--text"], "report.json"),
+        ],
+    )
+    def test_refuses_overwrite_before_research(self, runner, tmp_path, base, flags, existing):
+        target = tmp_path / existing
+        target.write_text("original")
+        with mock.patch("parallel_web_tools.cli.commands.run_research") as run:
+            result = runner.invoke(main, ["research", "run", "Q?", "-o", base, *flags])
 
-        with mock.patch("parallel_web_tools.cli.commands.run_research") as mock_run:
-            mock_run.return_value = {
-                "run_id": "trun_overwrite",
-                "result_url": "https://platform.parallel.ai/play/deep-research/trun_overwrite",
-                "status": "completed",
-                "output_schema": "auto",
-                "output": {"content": {"x": 1}},
-            }
+        run.assert_not_called()
+        assert result.exit_code != 0
+        assert target.read_text() == "original"
+        assert list(tmp_path.iterdir()) == [target]
+        message = json.loads(result.output)["error"]["message"] if "--json" in flags else result.output
+        assert "Refusing to overwrite" in message
+        assert existing in message
+        assert "--force" in message
 
-            result = runner.invoke(
-                main,
-                ["research", "run", "Q?", "-o", str(tmp_path / "report"), "--poll-interval", "1"],
-            )
+    @pytest.mark.parametrize("directory", ["reports", "reports/"])
+    def test_research_directory_uses_run_id(self, runner, tmp_path, directory):
+        if directory == "reports":
+            (tmp_path / directory).mkdir()
+        (tmp_path / "reports.json").write_text("keep")
+        with mock.patch("parallel_web_tools.cli.commands.run_research") as run:
+            run.return_value = {"run_id": "trun_dir", "output": {"type": "json", "content": {}}}
+            result = runner.invoke(main, ["research", "run", "Q?", "-o", directory])
+        assert result.exit_code == 0
+        assert (tmp_path / "reports" / "trun_dir.json").exists()
+        assert (tmp_path / "reports.json").read_text() == "keep"
 
-            assert result.exit_code != 0
-            assert "Refusing to overwrite" in result.output
-            # Existing file untouched
-            assert json.loads(target.read_text()) == {"existing": True}
+    def test_long_research_query_collision_is_json(self, runner, tmp_path):
+        (tmp_path / "report.json").write_text("keep")
+        with mock.patch("parallel_web_tools.cli.commands.run_research") as run:
+            result = runner.invoke(main, ["research", "run", "Q" * 15001, "-o", "report", "--json"])
+        run.assert_not_called()
+        assert result.exit_code == 2
+        assert json.loads(result.output)["error"]["type"] == "FileExistsError"
+
+    def test_research_output_appears_during_run(self, runner, tmp_path):
+        def complete(*args, **kwargs):
+            (tmp_path / "report.md").write_text("another report")
+            return {"run_id": "trun_late", "output": {"type": "text", "content": "new"}}
+
+        with mock.patch("parallel_web_tools.cli.commands.run_research", side_effect=complete):
+            result = runner.invoke(main, ["research", "run", "Q?", "-o", "report", "--json"])
+
+        assert result.exit_code != 0
+        assert "research poll trun_late" in json.loads(result.output)["error"]["message"]
+        assert (tmp_path / "report.md").read_text() == "another report"
+        assert not (tmp_path / "report.json").exists()
+
+    def test_auto_research_ignores_existing_markdown(self, runner, tmp_path):
+        (tmp_path / "report.md").write_text("keep")
+        with mock.patch("parallel_web_tools.cli.commands.run_research") as run:
+            run.return_value = {"run_id": "trun_auto", "output": {"type": "json", "content": {}}}
+            result = runner.invoke(main, ["research", "run", "Q?", "-o", "report"])
+
+        assert result.exit_code == 0
+        assert (tmp_path / "report.json").exists()
+        assert (tmp_path / "report.md").read_text() == "keep"
+
+    @pytest.mark.parametrize("flag", ["--dry-run", "--no-wait"])
+    def test_research_without_saving_ignores_existing_output(self, runner, tmp_path, flag):
+        (tmp_path / "report.json").write_text("keep")
+        with mock.patch(
+            "parallel_web_tools.cli.commands.create_research_task", return_value={"run_id": "trun_async"}
+        ) as create:
+            result = runner.invoke(main, ["research", "run", "Q?", "-o", "report", flag, "--json"])
+
+        assert result.exit_code == 0
+        assert create.call_count == (1 if flag == "--no-wait" else 0)
+        assert (tmp_path / "report.json").read_text() == "keep"
 
     def test_force_overwrites(self, runner, tmp_path):
         """--force should clobber existing files."""
